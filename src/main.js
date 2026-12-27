@@ -335,7 +335,8 @@ async function hfJoin(lines) {
  *
  * On a push or release run REWORK may also add a proof of the commit, for a
  * reviewer to confirm, to the record of the member who wrote it (`body.proof`). That needs
- * the run's account to be a connected REWORK member, a public repository,
+ * the run's account to be a connected REWORK member, a public repository (or
+ * `record-private: true` and the App on a private one, which is never named),
  * and GitHub attributing the commit's author to that account. The outcome is
  * reported either way; it never fails the build.
  */
@@ -357,6 +358,7 @@ async function requestAttestation(findings, lines) {
         commits_foreign: findings.commits_foreign,
         ai_disclosed: findings.ai_disclosed,
         truncated: findings.truncated,
+        record_private: String(process.env.RP_RECORD_PRIVATE).toLowerCase() === 'true',
       }),
     });
     if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);

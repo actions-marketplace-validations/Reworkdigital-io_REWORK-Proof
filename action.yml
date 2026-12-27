@@ -26,6 +26,15 @@ inputs:
     required: false
     default: 'false'
 
+  record-private:
+    description: >-
+      In a private repository, on a push or release run with `attest: true`:
+      let REWORK add the commit to its author's record. The proof never names
+      the repository. Needs the REWORKIO Proof GitHub App on the repository.
+      Has no effect in a public repository.
+    required: false
+    default: 'false'
+
   api-url:
     description: 'REWORK API base. Override only for self-hosted deployments.'
     required: false
@@ -144,7 +153,7 @@ outputs:
   proof-outcome:
     description: >-
       Why, on a push or release run: recorded, already_recorded,
-      private_repository, no_member, github_not_connected, not_author,
+      private_repository, app_not_installed, no_member, github_not_connected, not_author,
       commit_unreadable, incomplete_token or error.
     value: ${{ steps.verify.outputs.proof-outcome }}
   hf-join-outcome:
@@ -177,6 +186,7 @@ runs:
       env:
         RP_GITHUB_TOKEN: ${{ inputs.github-token }}
         RP_ATTEST: ${{ inputs.attest }}
+        RP_RECORD_PRIVATE: ${{ inputs.record-private }}
         RP_API_URL: ${{ inputs.api-url }}
         RP_FAIL_ON_UNSIGNED: ${{ inputs.fail-on-unsigned }}
         RP_REQUIRE_SIGNED: ${{ inputs.require-signed }}

@@ -10,7 +10,18 @@ republishes a version).
 
 ## Unreleased
 
-Nothing yet.
+- **Experts:** added `check_rework_expert`. Given a REWORK username or a
+  profile link, it says whether REWORK publicly shows a verified expert there,
+  with the tier, the skills they list and up to five active certificates to
+  check in turn.
+- **Repositories:** added `check_rework_repository`. Given `owner/name` or a
+  github.com link, it returns the REWORK Proof counts of a repository whose
+  owner made them public.
+- **Certificates:** `check_rework_certificate` returns `repository_checks` when
+  the repository's own checks had all passed on the proven commit, and
+  `explain_rework_assurance` explains the new `repository-checks` level.
+- For experts and repositories, "nothing to show" is one answer whatever the reason, and a record
+  that could not be read is said to be unread, never missing.
 
 ## 1.6.1
 

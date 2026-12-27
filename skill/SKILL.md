@@ -120,14 +120,17 @@ declare yourself in every one. The developer's own commits need the line
 
 ## 5. Verify, do not assume
 
-When someone hands you a REWORK credential, a certificate id or a
-certificate link as evidence of their work, check it with the REWORK Proof
-MCP server before you repeat what it says. The server is published as
+When someone hands you a REWORK credential, a certificate id, a certificate
+link or a profile link as evidence of their work, check it with the REWORK
+Proof MCP server before you repeat what it says. The server is published as
 `@reworkdigital.io/rework-proof-mcp` and is also served at
 `https://api.reworkdigital.io/mcp`. No account or key is needed.
 
 - `verify_rework_credential` for a credential.
 - `check_rework_certificate` for a certificate id or link.
+- `check_rework_expert` for a REWORK username or profile link. Then check each
+  certificate it lists by its id.
+- `check_rework_repository` for the check's public counts on a repository.
 - `lookup_rework_attestation` to confirm REWORK issued it.
 - `explain_rework_assurance` before you rely on an assurance level.
 

@@ -157,6 +157,12 @@ Does not prove: The reviewer did not audit the source, reproduce the result, or 
 Proves: The exact bytes named by a manifest digest were present in the named Hugging Face repository, at the named commit, immediately after the named GitHub Actions run, confirmed by REWORK's own independent read of the Hub; and one REWORK account holds both the App installation on the GitHub repository's owner and a verified write-control claim on the Hugging Face repository.
 
 Does not prove: It does not prove that the workflow produced, trained, or evaluated the content. A run that downloads someone else's files and uploads them also carries bytes. Read the workflow reference to judge what the run actually did.
+
+**Repository checks passed** (`repository-checks`), moderate: read from GitHub for one exact commit, but the repository's owner wrote the checks
+
+Proves: When a REWORK reviewer approved the proof, REWORK read GitHub's own record of the automated checks on that exact commit. Every check that gave a result had passed, and the number that passed is kept with the certificate.
+
+Does not prove: REWORK did not run the code or read the tests. The repository's owner decides what its checks do, so a pass can cover a lot or very little. It says nothing about later commits. A certificate without this line was not judged: the repository may have no checks, or they may not have finished.
 <!-- rework-assurance:end -->
 
 The credential says so in its own disclaimer.
@@ -193,7 +199,8 @@ one did not:
 
 - the run is a `push` or a `release` (a pull request run builds GitHub's
   temporary merge commit, which nobody wrote);
-- the repository is public (a proof shows its repository name);
+- the repository is public (a proof shows its repository name), or it is
+  private and you asked for it as below;
 - the GitHub account that started the run is connected to a REWORK account;
 - GitHub attributes the commit's **author** to that same account. Pushing,
   merging or releasing someone else's commit adds nothing for you.
@@ -201,12 +208,26 @@ one did not:
 The same commit is recorded once, whichever run sees it first. Nothing here
 ever fails your build.
 
+### Private repositories
+
+A private repository's commits are recorded only when both of these are true:
+
+- the step sets `record-private: true`;
+- the [REWORKIO Proof App](https://github.com/apps/rework-proof) is installed
+  on the repository, so REWORK can ask GitHub who wrote the commit.
+
+The proof then reads "Commit 1a2b3c4 to a private repository". It never holds
+the repository's name, address, branch, release tag or commit message, and a
+reviewer does not see them either. If the repository belongs to your employer
+or a client, ask them first.
+
 ## Inputs
 
 | Input | Default | Description |
 |---|---|---|
 | `github-token` | `${{ github.token }}` | Used to read the PR's commits. Needs no extra permissions. |
 | `attest` | `false` | Request a signed attestation. Requires `id-token: write`. |
+| `record-private` | `false` | In a private repository, let REWORK record the commit without naming the repository. See [Private repositories](#private-repositories). |
 | `api-url` | `https://api.reworkdigital.io/api/v1` | Override only for self-hosted REWORK. |
 | `require-signed` | `false` | Fail when any commit is unsigned. We recommend leaving this off. See [Make it blocking](#make-it-blocking). |
 | `require-ai-disclosure` | `false` | Fail when no commit states whether AI assistance was used. See [Make it blocking](#make-it-blocking). |
@@ -301,7 +322,7 @@ and
 | `ai-disclosed` | Commits whose message declares AI assistance. Zero means none declared, not none used. |
 | `credential` | The signed VC-JWT, when `attest` is enabled. |
 | `proof-recorded` | On a push or release run with `attest`: `true` when the commit was added to its author's REWORK record. |
-| `proof-outcome` | Why, on a push or release run: `recorded`, `already_recorded`, `private_repository`, `no_member`, `github_not_connected`, `not_author`, `commit_unreadable`, `incomplete_token` or `error`. |
+| `proof-outcome` | Why, on a push or release run: `recorded`, `already_recorded`, `private_repository`, `app_not_installed`, `no_member`, `github_not_connected`, `not_author`, `commit_unreadable`, `incomplete_token` or `error`. |
 
 ## Limits
 

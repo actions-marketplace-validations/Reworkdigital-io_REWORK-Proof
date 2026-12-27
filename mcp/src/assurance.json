@@ -18,6 +18,12 @@
       "means": "The exact bytes named by a manifest digest were present in the named Hugging Face repository, at the named commit, immediately after the named GitHub Actions run, confirmed by REWORK's own independent read of the Hub; and one REWORK account holds both the App installation on the GitHub repository's owner and a verified write-control claim on the Hugging Face repository.",
       "does_not_mean": "It does not prove that the workflow produced, trained, or evaluated the content. A run that downloads someone else's files and uploads them also carries bytes. Read the workflow reference to judge what the run actually did.",
       "strength": "moderate: strong on which bytes landed where and who controls both ends, silent on how they were made"
+    },
+    "repository-checks": {
+      "title": "Repository checks passed",
+      "means": "When a REWORK reviewer approved the proof, REWORK read GitHub's own record of the automated checks on that exact commit. Every check that gave a result had passed, and the number that passed is kept with the certificate.",
+      "does_not_mean": "REWORK did not run the code or read the tests. The repository's owner decides what its checks do, so a pass can cover a lot or very little. It says nothing about later commits. A certificate without this line was not judged: the repository may have no checks, or they may not have finished.",
+      "strength": "moderate: read from GitHub for one exact commit, but the repository's owner wrote the checks"
     }
   },
   "reads": [

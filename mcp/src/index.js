@@ -204,7 +204,93 @@ function certificateAnswer(record) {
   return out;
 }
 
+/**
+ * The answer for an expert, from what REWORK shows about them without signing
+ * in. Only the fields named here are passed on. The hosted server builds the
+ * same answer from the same record; a test compares the two.
+ */
+const EXPERT_FIELDS = ['name', 'headline', 'tier', 'location', 'skills', 'profile_url', 'certificates', 'more_certificates'];
+function expertAnswer(record) {
+  const r = record && typeof record === 'object' ? record : {};
+  const found = typeof r.found === 'boolean' ? r.found : null;
+  const out = { found };
+  if (found === true && r.expert && typeof r.expert === 'object' && !Array.isArray(r.expert)) {
+    out.expert = {};
+    for (const k of EXPERT_FIELDS) if (Object.prototype.hasOwnProperty.call(r.expert, k)) out.expert[k] = r.expert[k];
+  }
+  out.assurance_note = SPEC.notes[found === true ? 'expert_found' : found === false ? 'expert_not_found' : 'expert_unreadable'];
+  return out;
+}
+
+/**
+ * [owner, name] from "owner/name" or a github.com link to a repository or to
+ * anything inside it; null for any other text.
+ */
+const REPOSITORY = /^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})(?:[/?#].*)?$/i;
+const MAX_REPOSITORY_CHARS = 512;
+function parseRepository(text) {
+  const s = text.trim();
+  const found = s.length <= MAX_REPOSITORY_CHARS ? REPOSITORY.exec(s) : null;
+  if (!found) return null;
+  const name = found[2].replace(/\.git$/i, '');
+  return ['', '.', '..'].includes(name) ? null : [found[1], name];
+}
+
+/**
+ * The answer for a repository: null when it has no public summary, and a
+ * record with no name in it when the summary could not be read. Counts only.
+ */
+const CHECKED_FIELDS = ['pull_requests', 'pull_requests_merged', 'commits_seen', 'commits_signed', 'commits_ai_disclosed'];
+function repositoryAnswer(asked, record) {
+  if (record === null) return { found: false, repository: asked, url: null, assurance_note: SPEC.notes.repository_not_found };
+  const { repo_full_name: name, checked } = record;
+  if (typeof name !== 'string' || !checked || typeof checked !== 'object' || Array.isArray(checked)) {
+    return { found: null, repository: asked, url: null, assurance_note: SPEC.notes.repository_unreadable };
+  }
+  const text = (v) => (typeof v === 'string' ? v : null);
+  return {
+    found: true,
+    repository: name,
+    url: text(record.url),
+    checked: Object.fromEntries(CHECKED_FIELDS.map((k) => [k, Number.isInteger(checked[k]) ? checked[k] : null])),
+    last_checked_at: text(record.last_checked_at),
+    assurance_note: SPEC.notes.repository_found,
+  };
+}
+
 async function callTool(name, args) {
+  if (name === 'check_rework_expert') {
+    const ref = typeof (args && args.expert) === 'string' ? args.expert.trim() : '';
+    if (!ref) throw new Error(SPEC.errors.expert_required);
+    // Only the username or link is sent; REWORK decides what it may show.
+    let record;
+    try {
+      record = await http(`/proofs/experts/check?ref=${encodeURIComponent(ref)}`);
+    } catch (err) {
+      if (/REWORK API (400|422)\b/.test(String(err.message))) throw new Error(SPEC.errors.expert_unrecognised);
+      log(`expert check failed: ${err.message}`);
+      record = {};
+    }
+    return expertAnswer(record);
+  }
+
+  if (name === 'check_rework_repository') {
+    const ref = typeof (args && args.repository) === 'string' ? args.repository.trim() : '';
+    if (!ref) throw new Error(SPEC.errors.repository_required);
+    const parsed = parseRepository(ref);
+    if (!parsed) throw new Error(SPEC.errors.repository_unrecognised);
+    const [owner, repo] = parsed;
+    let record;
+    try {
+      record = await http(`/github-app/repo/public/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+    } catch (err) {
+      const missing = /REWORK API 404\b/.test(String(err.message));
+      if (!missing) log(`repository check failed: ${err.message}`);
+      record = missing ? null : {};
+    }
+    return repositoryAnswer(`${owner}/${repo}`, record);
+  }
+
   if (name === 'check_rework_certificate') {
     const ref = typeof (args && args.certificate) === 'string' ? args.certificate.trim() : '';
     if (!ref) throw new Error(SPEC.errors.certificate_required);
