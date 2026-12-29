@@ -20,126 +20,85 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const API = (process.env.REWORK_API_URL || 'https://api.reworkdigital.io/api/v1').replace(/\/$/, '');
-const SERVER_VERSION = '1.0.0';
 
-// Protocol revisions this server understands. The client's own revision is
-// echoed back when it appears here; otherwise the newest is offered and the
-// client decides whether it can proceed.
-const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const readJson = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, name), 'utf8'));
+
+// The version a client sees in serverInfo is package.json's, read at start,
+// so it cannot drift from what npm published. It was a typed '1.0.0' while
+// the package was 1.1.0 (found 2026-10-18); check_rework_proof_mcp.py pins
+// this now. package.json sits one level up from src/, inside the tarball.
+const SERVER_VERSION = readJson('../package.json').version;
+
+// Protocol revisions this server understands, newest first, read further
+// down from mcp-spec.json (SUPPORTED_PROTOCOLS and STATELESS_PROTOCOLS).
 const HTTP_TIMEOUT_MS = 15000;
 
 const log = (...a) => process.stderr.write(a.join(' ') + '\n');
 
 /**
  * What REWORK's assurance levels mean, and — more importantly — what they do
- * not. Held locally rather than fetched: an agent asking "how much does this
- * prove?" should get the same answer when the API is unreachable, and the
- * honest ceiling on a claim is not something to look up over the network.
+ * not. Read from `assurance.json` beside this file rather than fetched: an
+ * agent asking "how much does this prove?" should get the same answer when
+ * the API is unreachable, and the honest ceiling on a claim is not something
+ * to look up over the network. The same file is what the Action README and
+ * the reworkdigital.io/github page render, so every surface states one
+ * ceiling.
  */
-const ASSURANCE = {
-  'workflow-identity': {
-    means:
-      'GitHub cryptographically vouched that a specific workflow run belongs to a '
-      + 'specific repository and commit, and REWORK recorded the authorship signals '
-      + 'that run observed (commit signature state, whether commits resolve to the '
-      + 'PR author, disclosed AI assistance).',
-    does_not_mean:
-      'Nobody reviewed the code, ran it, or judged its quality. It does not say the '
-      + 'work is good, only who the git history says wrote it.',
-    strength: 'moderate — strong on identity, silent on quality',
-  },
-  'reviewed-reference': {
-    means:
-      'A REWORK reviewer watched a demonstration video and confirmed it corresponds '
-      + 'to the claimed work, and the video is fingerprinted so reuse is detectable.',
-    does_not_mean:
-      'The reviewer did not audit the source, reproduce the result, or verify claims '
-      + 'made verbally in the video.',
-    strength: 'moderate — human-checked, but of a demonstration rather than the artefact',
-  },
+const ASSURANCE_SPEC = readJson('assurance.json');
+// The tools and the fixed sentences this server returns (see TOOLS below).
+const SPEC = readJson('mcp-spec.json');
+
+// Two eras of the protocol, both spoken here:
+//   handshake  the client sends `initialize` first; its revision is echoed
+//              when it is known, otherwise the newest is offered.
+//   stateless  (2026-07-28) no handshake. Every request names its revision
+//              and the client's capabilities in `params._meta`, every result
+//              says `resultType`, and `server/discover` answers what the
+//              handshake used to.
+// A request carrying the stateless `_meta` is served that way; anything else
+// is served as before.
+const SUPPORTED_PROTOCOLS = SPEC.protocols.handshake;
+const STATELESS_PROTOCOLS = SPEC.protocols.stateless;
+const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
+const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
+const LIST_TTL_MS = 3600000;
+const ASSURANCE = ASSURANCE_SPEC.levels;
+
+/**
+ * Which commit-message declarations the checks count as AI assistance, from
+ * `ai-trailers.json`: the same definition the Action and the App check read.
+ * Listed in the explanation so an agent knows what "declared" means here. A
+ * declaration is something the author wrote; a count of zero means nothing
+ * was declared, never that no tool was used.
+ */
+const AI_TRAILERS = readJson('ai-trailers.json');
+const AI_DECLARATION = {
+  reads: SPEC.ai_declaration.reads,
+  tools: AI_TRAILERS.tools.map((t) => t.name),
+  zero_means: SPEC.ai_declaration.zero_means,
+  declared_means: SPEC.ai_declaration.declared_means,
 };
 
-const CREDENTIAL_TYPES = {
-  REWORKWorkflowAttestation: 'A CI run whose repository identity GitHub attested via OIDC.',
-  REWORKProofOfWorkCredential: 'A submitted piece of work that passed REWORK verification.',
-  REWORKVideoProvenanceReceipt: 'A reviewed demonstration video, fingerprinted against reuse.',
-  REWORKReputationPassport: "A holder's full verified history in one signed credential.",
-  REWORKReputationSummary: 'A summary of already-public verified facts about a holder.',
-};
+const CREDENTIAL_TYPES = SPEC.credential_types;
 
 // ── tools ──────────────────────────────────────────────────────────────────
 
-const TOOLS = [
-  {
-    name: 'verify_rework_credential',
-    description:
-      'Check whether a REWORK Verifiable Credential (a VC-JWT) is authentic, and '
-      + 'report what it claims. Use this when someone presents a credential as '
-      + 'evidence that they produced a piece of work. Returns whether the signature '
-      + 'is valid, who issued it, and the credential subject.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        credential: {
-          type: 'string',
-          description: 'The compact VC-JWT, three base64url segments separated by dots.',
-        },
-      },
-      required: ['credential'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'get_rework_issuer_keys',
-    description:
-      "Fetch REWORK's public signing keys (JWKS). Use this to verify a credential "
-      + 'offline yourself instead of trusting this server, or to confirm the issuer '
-      + 'key a credential names actually belongs to REWORK.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'explain_rework_assurance',
-    description:
-      'Explain what a REWORK assurance level or credential type proves, and what it '
-      + 'explicitly does not prove. Use this before relying on a credential, so a '
-      + 'weak claim is not read as a strong one.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        assurance: {
-          type: 'string',
-          description: 'Assurance level, e.g. "workflow-identity". Omit to list all.',
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'lookup_rework_attestation',
-    description:
-      'Check whether REWORK actually ISSUED a credential - not just whether its '
-      + 'signature verifies. A forged-but-well-formed token fails this; a real one '
-      + 'returns its issuance record and the CURRENT OpenTimestamps receipt, which '
-      + 'may have been upgraded to a Bitcoin confirmation since issue. Pass the '
-      + 'credential (its sha256 is the lookup key) or the digest directly.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        credential: {
-          type: 'string',
-          description: 'The VC-JWT. Hashed locally; never sent anywhere.',
-        },
-        digest: {
-          type: 'string',
-          description: 'sha256 hex of the credential, if you already have it.',
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-];
+/**
+ * The tools, from `mcp-spec.json`: one definition for this server and for the
+ * hosted one REWORK runs (the Claude directory lists a server by URL, and it
+ * requires each tool to carry a title and a read-only or destructive hint).
+ * Every tool here only reads, so each carries readOnlyHint.
+ */
+const TOOLS = SPEC.tools.map((t) => JSON.parse(JSON.stringify(t)));
+// Here the lookup hashes the credential in this process, which is a stronger
+// promise than the shared wording makes, so this server says so.
+TOOLS.find((t) => t.name === 'lookup_rework_attestation').inputSchema.properties.credential.description =
+  'The VC-JWT. Hashed locally and never sent anywhere. For a certificate credential, the certificate id it names (already public) is looked up as well.';
 
 async function http(path, { method = 'GET', body } = {}) {
   const ctl = new AbortController();
@@ -161,26 +120,227 @@ async function http(path, { method = 'GET', body } = {}) {
   }
 }
 
+/**
+ * What a credential SAYS it is, read without checking its signature: the kind
+ * of REWORK credential, and the certificate it names when it is a certificate
+ * credential. Never evidence on its own: a forger writes these too.
+ */
+function stated(credential) {
+  const out = { type: null, certificate_id: null };
+  const parts = typeof credential === 'string' ? credential.trim().split('.') : [];
+  if (parts.length !== 3) return out;
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return out;
+  }
+  const vc = payload && typeof payload === 'object' ? payload.vc : null;
+  if (!vc || typeof vc !== 'object' || Array.isArray(vc)) return out;
+  for (const kind of Array.isArray(vc.type) ? vc.type : []) {
+    if (typeof kind === 'string' && Object.prototype.hasOwnProperty.call(CREDENTIAL_TYPES, kind)) {
+      out.type = kind;
+      break;
+    }
+  }
+  if (out.type === SPEC.registry.certificate_type) {
+    const subject = vc.credentialSubject;
+    const achievement = subject && typeof subject === 'object' ? subject.achievement : null;
+    const found = (achievement && typeof achievement === 'object' ? achievement.identifier : null) || payload.jti;
+    if (typeof found === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(found)) out.certificate_id = found;
+  }
+  return out;
+}
+
+/**
+ * What REWORK holds for a certificate id. Only the id is sent, and it is
+ * already public on the certificate's own page; `found` and `revoked` are null
+ * when the API could not be reached, so "could not look" is never reported as
+ * "no such certificate".
+ */
+async function certificateRecord(id) {
+  const fallback = { id, found: null, revoked: null, verify_url: `${SPEC.site}/verify/${id}` };
+  try {
+    const res = await http(`/proofs/certificates/${encodeURIComponent(id)}/status`);
+    return {
+      id,
+      found: typeof res.found === 'boolean' ? res.found : null,
+      revoked: typeof res.revoked === 'boolean' ? res.revoked : null,
+      verify_url: fallback.verify_url,
+    };
+  } catch (err) {
+    log(`certificate ${id} could not be read: ${err.message}`);
+    return fallback;
+  }
+}
+
+/**
+ * The tool's answer from REWORK's record of a certificate, with the note that
+ * fits it. The hosted server builds the same answer from the same record
+ * (certificate_answer in its Python); a test compares the two.
+ */
+function certificateAnswer(record) {
+  const r = record && typeof record === 'object' ? record : {};
+  const flag = (v) => (typeof v === 'boolean' ? v : null);
+  const text = (v) => (typeof v === 'string' ? v : null);
+  const out = {
+    found: flag(r.found),
+    active: flag(r.active),
+    revoked: flag(r.revoked),
+    certificate_id: text(r.certificate_id),
+    status: text(r.status),
+    verify_url: text(r.verify_url),
+  };
+  if (out.found === true && out.active === true && r.certificate && typeof r.certificate === 'object' && !Array.isArray(r.certificate)) {
+    out.certificate = r.certificate;
+  }
+  let note;
+  if (out.found === null) note = SPEC.notes.certificate_unreadable;
+  else if (out.found === false) note = SPEC.notes.certificate_not_found;
+  else if (out.revoked === true) note = SPEC.notes.certificate_revoked;
+  else if (out.active === true) note = SPEC.notes.certificate_active;
+  else note = SPEC.notes.certificate_inactive;
+  out.assurance_note = note;
+  return out;
+}
+
+/**
+ * The answer for an expert, from what REWORK shows about them without signing
+ * in. Only the fields named here are passed on. The hosted server builds the
+ * same answer from the same record; a test compares the two.
+ */
+const EXPERT_FIELDS = ['name', 'headline', 'tier', 'location', 'skills', 'profile_url', 'certificates', 'more_certificates'];
+function expertAnswer(record) {
+  const r = record && typeof record === 'object' ? record : {};
+  const found = typeof r.found === 'boolean' ? r.found : null;
+  const out = { found };
+  if (found === true && r.expert && typeof r.expert === 'object' && !Array.isArray(r.expert)) {
+    out.expert = {};
+    for (const k of EXPERT_FIELDS) if (Object.prototype.hasOwnProperty.call(r.expert, k)) out.expert[k] = r.expert[k];
+  }
+  out.assurance_note = SPEC.notes[found === true ? 'expert_found' : found === false ? 'expert_not_found' : 'expert_unreadable'];
+  return out;
+}
+
+/**
+ * [owner, name] from "owner/name" or a github.com link to a repository or to
+ * anything inside it; null for any other text.
+ */
+const REPOSITORY = /^(?:(?:https?:\/\/)?(?:www\.)?github\.com\/)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})(?:[/?#].*)?$/i;
+const MAX_REPOSITORY_CHARS = 512;
+function parseRepository(text) {
+  const s = text.trim();
+  const found = s.length <= MAX_REPOSITORY_CHARS ? REPOSITORY.exec(s) : null;
+  if (!found) return null;
+  const name = found[2].replace(/\.git$/i, '');
+  return ['', '.', '..'].includes(name) ? null : [found[1], name];
+}
+
+/**
+ * The answer for a repository: null when it has no public summary, and a
+ * record with no name in it when the summary could not be read. Counts only.
+ */
+const CHECKED_FIELDS = ['pull_requests', 'pull_requests_merged', 'commits_seen', 'commits_signed', 'commits_ai_disclosed'];
+function repositoryAnswer(asked, record) {
+  if (record === null) return { found: false, repository: asked, url: null, assurance_note: SPEC.notes.repository_not_found };
+  const { repo_full_name: name, checked } = record;
+  if (typeof name !== 'string' || !checked || typeof checked !== 'object' || Array.isArray(checked)) {
+    return { found: null, repository: asked, url: null, assurance_note: SPEC.notes.repository_unreadable };
+  }
+  const text = (v) => (typeof v === 'string' ? v : null);
+  return {
+    found: true,
+    repository: name,
+    url: text(record.url),
+    checked: Object.fromEntries(CHECKED_FIELDS.map((k) => [k, Number.isInteger(checked[k]) ? checked[k] : null])),
+    last_checked_at: text(record.last_checked_at),
+    assurance_note: SPEC.notes.repository_found,
+  };
+}
+
 async function callTool(name, args) {
+  if (name === 'check_rework_expert') {
+    const ref = typeof (args && args.expert) === 'string' ? args.expert.trim() : '';
+    if (!ref) throw new Error(SPEC.errors.expert_required);
+    // Only the username or link is sent; REWORK decides what it may show.
+    let record;
+    try {
+      record = await http(`/proofs/experts/check?ref=${encodeURIComponent(ref)}`);
+    } catch (err) {
+      if (/REWORK API (400|422)\b/.test(String(err.message))) throw new Error(SPEC.errors.expert_unrecognised);
+      log(`expert check failed: ${err.message}`);
+      record = {};
+    }
+    return expertAnswer(record);
+  }
+
+  if (name === 'check_rework_repository') {
+    const ref = typeof (args && args.repository) === 'string' ? args.repository.trim() : '';
+    if (!ref) throw new Error(SPEC.errors.repository_required);
+    const parsed = parseRepository(ref);
+    if (!parsed) throw new Error(SPEC.errors.repository_unrecognised);
+    const [owner, repo] = parsed;
+    let record;
+    try {
+      record = await http(`/github-app/repo/public/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+    } catch (err) {
+      const missing = /REWORK API 404\b/.test(String(err.message));
+      if (!missing) log(`repository check failed: ${err.message}`);
+      record = missing ? null : {};
+    }
+    return repositoryAnswer(`${owner}/${repo}`, record);
+  }
+
+  if (name === 'check_rework_certificate') {
+    const ref = typeof (args && args.certificate) === 'string' ? args.certificate.trim() : '';
+    if (!ref) throw new Error(SPEC.errors.certificate_required);
+    // REWORK reads the certificate the ID or link names; only that text is
+    // sent, and it is already public on the certificate's own page.
+    let record;
+    try {
+      record = await http(`/proofs/certificates/check?ref=${encodeURIComponent(ref)}`);
+    } catch (err) {
+      if (/REWORK API (400|422)\b/.test(String(err.message))) throw new Error(SPEC.errors.certificate_unrecognised);
+      log(`certificate check failed: ${err.message}`);
+      record = {};
+    }
+    return certificateAnswer(record);
+  }
+
   if (name === 'verify_rework_credential') {
     const credential = (args && args.credential) || '';
-    if (!credential.trim()) throw new Error('credential is required');
+    if (!credential.trim()) throw new Error(SPEC.errors.credential_required);
     const res = await http('/proofs/credentials/verify', {
       method: 'POST',
       body: { credential },
     });
     const subject = res.credential_subject || {};
     const assurance = subject.assurance;
+    // The API checks the signature, the expiry, and whether REWORK has since
+    // revoked the credential. `revoked` is true, false, or null (nothing to
+    // check, or it could not be read); a server that predates the check
+    // sends nothing, which is null too.
+    const revoked = typeof res.revoked === 'boolean' ? res.revoked : null;
+    // The API has checked the signature by here, so what the credential
+    // states about its kind is REWORK's word.
+    const kind = (res.valid === true || revoked === true) ? stated(credential).type : null;
+    let note;
+    if (revoked === true) note = SPEC.notes.revoked;
+    else if (assurance && ASSURANCE[assurance]) note = ASSURANCE[assurance].does_not_mean;
+    // A kind of credential with no assurance level by design (a certificate,
+    // a receipt, a passport): say what it is and its ceiling.
+    else if ((assurance === undefined || assurance === null) && kind) note = `${CREDENTIAL_TYPES[kind]} ${SPEC.notes.no_assurance_level}`;
+    else note = SPEC.notes.unknown_assurance;
     return {
       valid: res.valid === true,
       reason: res.reason || null,
+      revoked,
       issuer: res.issuer || null,
+      credential_type: kind,
       credential_subject: subject,
       // An agent that only reads `valid` would treat every credential as
       // equally strong. Ship the ceiling alongside the verdict.
-      assurance_note: assurance && ASSURANCE[assurance]
-        ? ASSURANCE[assurance].does_not_mean
-        : 'Assurance level not recognised — do not assume this proves more than it states.',
+      assurance_note: note,
     };
   }
 
@@ -195,9 +355,14 @@ async function callTool(name, args) {
       if (!entry) {
         return { error: `unknown assurance level: ${level}`, known: Object.keys(ASSURANCE) };
       }
-      return { assurance: level, ...entry };
+      return { assurance: level, ...entry, ai_declaration: AI_DECLARATION };
     }
-    return { assurance_levels: ASSURANCE, credential_types: CREDENTIAL_TYPES };
+    return {
+      assurance_levels: ASSURANCE,
+      what_the_check_reads: ASSURANCE_SPEC.reads,
+      ai_declaration: AI_DECLARATION,
+      credential_types: CREDENTIAL_TYPES,
+    };
   }
 
   if (name === 'lookup_rework_attestation') {
@@ -207,35 +372,47 @@ async function callTool(name, args) {
       digest = crypto.createHash('sha256').update(args.credential, 'utf8').digest('hex');
     }
     if (!digest || !/^[0-9a-f]{64}$/.test(String(digest).toLowerCase())) {
-      throw new Error('pass either `credential` (the VC-JWT) or `digest` (64 hex chars)');
+      throw new Error(SPEC.errors.digest_required);
     }
     digest = String(digest).toLowerCase();
     try {
       const record = await http(`/github-app/attestations/${digest}`);
+      // A repository-control challenge can be genuine and still prove
+      // nothing today: say so unless its claim is verified.
+      const claim = record && typeof record.claim === 'object' && record.claim !== null ? record.claim : null;
+      const note = claim && claim.status !== 'verified'
+        ? SPEC.notes.claim_not_current.replace('{status}', String(claim.status || 'unknown'))
+        : SPEC.notes.issued;
       return {
         ...record,
-        assurance_note:
-          'Issuance confirms REWORK signed a credential with this digest. It is '
-          + 'still not a review of the code or a claim the work is any good - '
-          + 'and a "submitted" timestamp is a calendar promise, only "confirmed" '
-          + 'means anchored in Bitcoin.',
+        assurance_note: note,
       };
     } catch (err) {
       if (String(err.message).includes('REWORK API 404')) {
+        const said = args && args.credential ? stated(args.credential) : { type: null, certificate_id: null };
+        if (SPEC.registry.newest_only.includes(said.type)) {
+          return { issued: null, digest_sha256: digest, credential_type: said.type, assurance_note: SPEC.notes.registry_newest_only };
+        }
+        if (SPEC.registry.signed_afresh.includes(said.type)) {
+          // Signed afresh on every download: no two copies share a digest, so
+          // there was never a record to find, and "not issued" would be a
+          // false alarm about a genuine credential.
+          const answer = { issued: null, digest_sha256: digest, credential_type: said.type };
+          if (said.certificate_id) answer.certificate = await certificateRecord(said.certificate_id);
+          answer.assurance_note = SPEC.notes.registry_not_kept;
+          return answer;
+        }
         return {
           issued: false,
           digest_sha256: digest,
-          assurance_note:
-            'REWORK has no record of issuing a credential with this digest. A '
-            + 'valid signature with no issuance record deserves suspicion: it '
-            + 'could predate the registry, or it could be a key compromise.',
+          assurance_note: SPEC.notes.not_issued,
         };
       }
       throw err;
     }
   }
 
-  throw new Error(`unknown tool: ${name}`);
+  throw new Error(`unknown tool: ${name}. This server has: ${[...TOOL_NAMES].sort().join(', ')}`);
 }
 
 // ── JSON-RPC plumbing ──────────────────────────────────────────────────────
@@ -245,10 +422,81 @@ function send(msg) {
 }
 
 function result(id, value) { send({ jsonrpc: '2.0', id, result: value }); }
-function failure(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
+function failure(id, code, message, data) {
+  const error = data === undefined ? { code, message } : { code, message, data };
+  send({ jsonrpc: '2.0', id, error });
+}
+
+const serverInfo = () => ({
+  name: SPEC.server.name, title: SPEC.server.title, version: SERVER_VERSION, description: SPEC.server.description,
+});
+
+const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
+
+/** A request of the stateless era: answered whole, with no handshake before it. */
+async function handleStateless(msg, meta) {
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return undefined;
+  const requested = meta[META_VERSION];
+  if (!STATELESS_PROTOCOLS.includes(requested)) {
+    return failure(id, -32022, 'Unsupported protocol version',
+      { supported: [...STATELESS_PROTOCOLS, ...SUPPORTED_PROTOCOLS], requested });
+  }
+  const caps = meta[META_CLIENT_CAPABILITIES];
+  if (!caps || typeof caps !== 'object' || Array.isArray(caps)) {
+    return failure(id, -32602, `Invalid params: params._meta must carry ${META_CLIENT_CAPABILITIES} (an object, which may be empty)`);
+  }
+  if (method === 'server/discover') {
+    return result(id, {
+      resultType: 'complete',
+      supportedVersions: [...STATELESS_PROTOCOLS, ...SUPPORTED_PROTOCOLS],
+      capabilities: { tools: {} },
+      instructions: SPEC.server.instructions,
+      ttlMs: LIST_TTL_MS,
+      cacheScope: 'public',
+      _meta: { [META_SERVER_INFO]: serverInfo() },
+    });
+  }
+  if (method === 'tools/list') {
+    return result(id, { resultType: 'complete', tools: TOOLS, ttlMs: LIST_TTL_MS, cacheScope: 'public' });
+  }
+  if (method === 'tools/call') {
+    const name = params && params.name;
+    const args = params && params.arguments;
+    // A tool this server does not have is answered as a result the model can
+    // read, naming the tools that exist (callTool throws it), as the
+    // handshake era always has. It used to be a protocol error here, which
+    // gives the model nothing to act on. Arguments that are not an object
+    // stay a protocol error: there is no tool to hand them to. What is wrong
+    // inside the arguments is the tool's to report.
+    const known = typeof name === 'string' && TOOL_NAMES.has(name);
+    if (known && args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) {
+      return failure(id, -32602, 'Invalid params: arguments must be an object');
+    }
+    try {
+      const out = await callTool(name, args || {});
+      return result(id, {
+        resultType: 'complete',
+        content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+        structuredContent: out,
+        isError: false,
+      });
+    } catch (err) {
+      return result(id, {
+        resultType: 'complete',
+        content: [{ type: 'text', text: `Tool ${name} failed: ${err.message}` }],
+        isError: true,
+      });
+    }
+  }
+  return failure(id, -32601, `Method not found: ${method}`);
+}
 
 async function handle(msg) {
   const { id, method, params } = msg;
+
+  const meta = params && params._meta && typeof params._meta === 'object' ? params._meta : null;
+  if (meta && META_VERSION in meta) return handleStateless(msg, meta);
 
   // A notification has no id and must never be answered - replying to one is
   // a protocol violation the client reports as an unsolicited response.
@@ -259,7 +507,8 @@ async function handle(msg) {
     return result(id, {
       protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0],
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: 'rework-proof', version: SERVER_VERSION },
+      serverInfo: serverInfo(),
+      instructions: SPEC.server.instructions,
     });
   }
 
@@ -274,8 +523,12 @@ async function handle(msg) {
     const name = params && params.name;
     try {
       const out = await callTool(name, (params && params.arguments) || {});
+      // The same answer twice: as data a client can read field by field
+      // (each tool declares its outputSchema), and as text for a client that
+      // only reads text.
       return result(id, {
         content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+        structuredContent: out,
         isError: false,
       });
     } catch (err) {
@@ -293,6 +546,7 @@ async function handle(msg) {
 }
 
 let buffer = '';
+const inFlight = new Set();
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buffer += chunk;
@@ -308,14 +562,21 @@ process.stdin.on('data', (chunk) => {
       log(`dropping unparseable frame: ${err.message}`);
       continue;
     }
-    Promise.resolve(handle(msg)).catch((err) => {
+    const work = Promise.resolve(handle(msg)).catch((err) => {
       log(`handler error: ${err.stack || err.message}`);
       if (msg && msg.id !== undefined && msg.id !== null) {
         failure(msg.id, -32603, `Internal error: ${err.message}`);
       }
     });
+    inFlight.add(work);
+    work.finally(() => inFlight.delete(work));
   }
 });
 
-process.stdin.on('end', () => process.exit(0));
+// When the client closes its end, answer what it already asked before
+// leaving. Exiting at once dropped any tool call still waiting on the
+// network, so a client that sent a call and then closed got no answer.
+process.stdin.on('end', () => {
+  Promise.allSettled([...inFlight]).then(() => process.exit(0));
+});
 log(`rework-proof MCP server ready (api=${API})`);

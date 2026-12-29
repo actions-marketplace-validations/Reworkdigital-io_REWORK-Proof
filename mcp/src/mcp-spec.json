@@ -1,0 +1,645 @@
+{
+  "_comment": "The REWORK Proof MCP server's tools and the fixed sentences it returns, in one file. Two servers read it: this package (stdio, index.js beside this file) and the hosted server REWORK runs at https://api.reworkdigital.io/mcp, so neither can describe a tool, or the ceiling on a claim, differently from the other. Every tool only reads: readOnlyHint is true on all of them.",
+  "server": {
+    "name": "rework-proof",
+    "title": "REWORK Proof",
+    "description": "Check whether delivered work is genuinely the author's: verify a REWORK credential or certificate, see whether it was revoked or ever issued, and read what it does and does not prove.",
+    "instructions": "Read `assurance_note` with every result: it states the ceiling on what the result proves. A valid signature is not a review of the work."
+  },
+  "protocols": {
+    "_comment": "Revisions of the Model Context Protocol this server speaks, newest first. `handshake` revisions begin with `initialize`. `stateless` revisions have no handshake: every request names its revision in `params._meta`.",
+    "handshake": [
+      "2025-11-25",
+      "2025-06-18",
+      "2025-03-26",
+      "2024-11-05"
+    ],
+    "stateless": [
+      "2026-07-28"
+    ]
+  },
+  "tools": [
+    {
+      "name": "verify_rework_credential",
+      "title": "Verify a REWORK credential",
+      "description": "Check whether a REWORK Verifiable Credential (a VC-JWT) is authentic, and report what it claims. Use this when someone presents a credential as evidence that they produced a piece of work. Returns whether the signature is valid, whether REWORK has since revoked it, who issued it, and the credential subject.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "type": "string",
+            "description": "The compact VC-JWT, three base64url segments separated by dots."
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "valid": {
+            "type": "boolean",
+            "description": "True only when the signature verifies against REWORK's key, the credential has not expired, and REWORK has not revoked it."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the credential is not valid; null when it is."
+          },
+          "revoked": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when REWORK revoked the credential after issuing it; false when it was checked and stands; null when there is nothing to check (not a certificate credential, or not valid) or the status could not be read."
+          },
+          "issuer": {
+            "description": "Who issued the credential, as the credential states it; null when it is not valid."
+          },
+          "credential_subject": {
+            "type": "object",
+            "description": "What the credential claims. Empty when it is not valid."
+          },
+          "assurance_note": {
+            "type": "string",
+            "description": "The ceiling on what this result proves. Read it before relying on the result."
+          },
+          "credential_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which kind of REWORK credential this is, as the credential states it; null when it is not valid or not a known kind."
+          }
+        },
+        "required": [
+          "valid",
+          "reason",
+          "revoked",
+          "credential_subject",
+          "assurance_note"
+        ]
+      },
+      "annotations": {
+        "title": "Verify a REWORK credential",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "get_rework_issuer_keys",
+      "title": "Get REWORK's public signing keys",
+      "description": "Fetch REWORK's public signing keys (JWKS). Use this to verify a credential offline yourself instead of trusting this server, or to confirm the issuer key a credential names actually belongs to REWORK.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "REWORK's public signing keys, as a JSON Web Key Set."
+          }
+        },
+        "required": [
+          "keys"
+        ]
+      },
+      "annotations": {
+        "title": "Get REWORK's public signing keys",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "explain_rework_assurance",
+      "title": "Explain a REWORK assurance level",
+      "description": "Explain what a REWORK assurance level or credential type proves, and what it explicitly does not prove. Use this before relying on a credential, so a weak claim is not read as a strong one.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "assurance": {
+            "type": "string",
+            "description": "Assurance level, e.g. \"workflow-identity\". Omit to list all."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "description": "One level when `assurance` was given, every level otherwise, or `error` with the known levels when the level asked for does not exist.",
+        "properties": {
+          "assurance": {
+            "type": "string"
+          },
+          "assurance_levels": {
+            "type": "object"
+          },
+          "what_the_check_reads": {},
+          "ai_declaration": {
+            "type": "object"
+          },
+          "credential_types": {
+            "type": "object"
+          },
+          "error": {
+            "type": "string"
+          },
+          "known": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "annotations": {
+        "title": "Explain a REWORK assurance level",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "lookup_rework_attestation",
+      "title": "Look up whether REWORK issued a credential",
+      "description": "Check whether REWORK actually ISSUED a credential - not just whether its signature verifies. A forged-but-well-formed token fails this; a real one returns its issuance record and the CURRENT OpenTimestamps receipt, which may have been upgraded to a Bitcoin confirmation since issue. Pass the credential (its sha256 is the lookup key) or the digest directly. Workflow attestations and Hugging Face credentials are recorded. Certificate, video-receipt and passport credentials are signed afresh on every download and have no issuance record: pass the credential itself (not its digest) and the answer says so, with the certificate it names looked up instead.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "credential": {
+            "type": "string",
+            "description": "The VC-JWT. Only its sha256 digest is used as the lookup key; the credential itself is not stored. For a certificate credential, the certificate id it names is looked up as well."
+          },
+          "digest": {
+            "type": "string",
+            "description": "sha256 hex of the credential, if you already have it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "issued": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether REWORK has a record of issuing a credential with this digest. Null when REWORK keeps no per-digest record for this kind of credential, so the lookup can neither confirm nor deny it."
+          },
+          "digest_sha256": {
+            "type": "string"
+          },
+          "assurance_note": {
+            "type": "string",
+            "description": "The ceiling on what this result proves. Read it before relying on the result."
+          },
+          "credential_type": {
+            "type": "string",
+            "description": "The kind of credential: from REWORK's record when one was found, otherwise as the credential states it (unverified)."
+          },
+          "certificate": {
+            "type": "object",
+            "description": "Present for a certificate credential: the certificate it names, looked up by id.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "found": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether REWORK has that certificate; null when it could not be read."
+              },
+              "revoked": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether it has been revoked; null when not found or not read."
+              },
+              "verify_url": {
+                "type": "string",
+                "description": "Its public page."
+              }
+            },
+            "required": [
+              "id",
+              "found",
+              "revoked",
+              "verify_url"
+            ]
+          },
+          "github": {
+            "type": "object",
+            "description": "For a Hugging Face join: the GitHub Actions run, as REWORK recorded it."
+          },
+          "huggingface": {
+            "type": "object",
+            "description": "For a Hugging Face credential: the repository (and for a join, the exact content state) REWORK recorded."
+          },
+          "claim": {
+            "type": "object",
+            "description": "For a repository-control challenge: the claim's state now (status, verdict, lease). Only a status of verified shows control today."
+          },
+          "timestamp": {
+            "type": "object",
+            "description": "The OpenTimestamps receipt as REWORK holds it now. Only a status of confirmed is anchored in Bitcoin."
+          }
+        },
+        "required": [
+          "issued",
+          "digest_sha256",
+          "assurance_note"
+        ]
+      },
+      "annotations": {
+        "title": "Look up whether REWORK issued a credential",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "check_rework_certificate",
+      "title": "Check a REWORK certificate by ID or link",
+      "description": "Check a REWORK certificate from its ID or its link, which is what people usually share: whether REWORK holds it, whether it is active or revoked, and what its public page shows (holder, title, issue date, verified proofs and skills, a verified result when there is one, and the work behind it: each verified proof's title, description, type, links and skills). Answer questions about the work from this result; the public page loads in a browser and cannot be fetched as text. Use this when you are given a certificate ID (such as RW-CERT-...) or a link to /verify/... or /certificates/share/....",
+      "annotations": {
+        "title": "Check a REWORK certificate by ID or link",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "certificate": {
+            "type": "string",
+            "description": "A certificate ID, or a link to a REWORK certificate page (/verify/<id> or /certificates/share/<token>)."
+          }
+        },
+        "required": [
+          "certificate"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "found": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether REWORK holds a certificate under this ID or link. Null when the records could not be read just now."
+          },
+          "active": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the certificate is active. Null when unknown."
+          },
+          "revoked": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether REWORK revoked it. Null when unknown."
+          },
+          "certificate_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The certificate's status as REWORK records it."
+          },
+          "verify_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The certificate's public page."
+          },
+          "certificate": {
+            "type": "object",
+            "description": "What the public page shows, for an active certificate only: holder, title, issued_at, verified_proofs, verified_skills, verified_result when there is one, and work: one entry per proof the page shows, with its title, description (description_cut is true when it was shortened), type, status (verified, or stale when the evidence has changed since it was verified), verified_at, links and skills. The descriptions are the holder's own words. work_complete is false when the list may be shorter than the page."
+          },
+          "assurance_note": {
+            "type": "string",
+            "description": "The ceiling on what this result proves. Read it before relying on the result."
+          }
+        },
+        "required": [
+          "found",
+          "active",
+          "revoked",
+          "certificate_id",
+          "status",
+          "verify_url",
+          "assurance_note"
+        ]
+      }
+    },
+    {
+      "name": "check_rework_expert",
+      "title": "Check a REWORK expert by username or link",
+      "description": "Check whether REWORK publicly shows a verified expert under a username or a profile link, which is what an expert puts in a proposal or on a website. Returns what REWORK already shows search engines about a verified expert: name, headline, tier, location, the skills they list, and up to five active certificates with the ID and public page of each. No contact details, rates or reviews. People cannot be looked up by name or email. Use this when you are given a REWORK username or a link to /professional/....",
+      "annotations": {
+        "title": "Check a REWORK expert by username or link",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "expert": {
+            "type": "string",
+            "description": "A REWORK username, or a link to a REWORK profile (/professional/<username>)."
+          }
+        },
+        "required": [
+          "expert"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "found": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when REWORK publicly shows a verified expert under this username or link. False when it shows none, which does not say why. Null when the records could not be read just now."
+          },
+          "expert": {
+            "type": "object",
+            "description": "What REWORK shows about this expert without signing in. Present only when found.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "headline": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The expert's own words."
+              },
+              "tier": {
+                "type": "string",
+                "description": "Bronze, Silver, Gold or Diamond. Bronze means REWORK verified their identity. The higher tiers also need rising numbers of verified proofs and skills."
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Skills the expert lists on their profile. Listing one does not mean REWORK verified it."
+              },
+              "profile_url": {
+                "type": "string",
+                "description": "Their profile. Most of it needs a REWORK sign-in."
+              },
+              "certificates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "certificate_id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "verify_url": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "Active certificates, newest first, at most five."
+              },
+              "more_certificates": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "True when there may be more active certificates than the ones listed. Null when certificates could not be read just now."
+              }
+            }
+          },
+          "assurance_note": {
+            "type": "string",
+            "description": "The ceiling on what this result proves. Read it before relying on the result."
+          }
+        },
+        "required": [
+          "found",
+          "assurance_note"
+        ]
+      }
+    },
+    {
+      "name": "check_rework_repository",
+      "title": "Check a GitHub repository's REWORK Proof summary",
+      "description": "Check what the REWORK Proof check has counted on a GitHub repository whose owner made the summary public: pull requests checked and merged, commits seen, how many of them were signed, and how many declared AI assistance. Counts only: no people, no commits and no grade. A repository with no public summary gets the same answer as one that does not exist. Use this when you are given a repository as owner/name or as a github.com link.",
+      "annotations": {
+        "title": "Check a GitHub repository's REWORK Proof summary",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repository": {
+            "type": "string",
+            "description": "A GitHub repository as owner/name, or a github.com link to it."
+          }
+        },
+        "required": [
+          "repository"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "found": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when the repository has a public summary. False when it has none, which does not say why. Null when the records could not be read just now."
+          },
+          "repository": {
+            "type": "string",
+            "description": "The repository, as owner/name."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository on GitHub. Null when it has no public summary."
+          },
+          "checked": {
+            "type": "object",
+            "description": "What the check has counted. Present only when found.",
+            "properties": {
+              "pull_requests": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Pull requests checked."
+              },
+              "pull_requests_merged": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Of those, how many were merged."
+              },
+              "commits_seen": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Commits read in those pull requests."
+              },
+              "commits_signed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Commits GitHub reported as signed."
+              },
+              "commits_ai_disclosed": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "Commits whose message declared AI assistance. Zero means none declared it, not that none used it."
+              }
+            }
+          },
+          "last_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "assurance_note": {
+            "type": "string",
+            "description": "The ceiling on what this result proves. Read it before relying on the result."
+          }
+        },
+        "required": [
+          "found",
+          "repository",
+          "url",
+          "assurance_note"
+        ]
+      }
+    }
+  ],
+  "credential_types": {
+    "REWORKWorkflowAttestation": "A CI run whose repository identity GitHub attested via OIDC.",
+    "REWORKBuildReceipt": "What the REWORK Proof App read about one merged pull request: declared AI tools, approvals and lines changed.",
+    "REWORKHfJoinedPublication": "A Hugging Face publication joined to the CI run that preceded it, confirmed by REWORK's own read of the Hub.",
+    "REWORKHfRepoControl": "A challenge REWORK issued to prove write control of a Hugging Face repository. It shows control only while REWORK holds the claim as verified.",
+    "REWORKProofOfWorkCredential": "A submitted piece of work that passed REWORK verification.",
+    "REWORKVideoProvenanceReceipt": "A reviewed demonstration video, fingerprinted against reuse.",
+    "REWORKReputationPassport": "A holder's full verified history in one signed credential.",
+    "REWORKReputationSummary": "A summary of already-public verified facts about a holder."
+  },
+  "ai_declaration": {
+    "reads": "Commit messages only: a Co-authored-by, Assisted-by or Generated-by trailer naming one of the tools below; an Assisted-by trailer in the AGENT:MODEL form; a Claude-Session, Amp-Thread-ID or Replit-Commit-Author trailer; an `AI-assisted: true` line; or a \"Generated with\" line.",
+    "zero_means": "No commit message declared a tool. It does not mean no tool was used; a message with no trailer looks the same either way.",
+    "declared_means": "The author chose to say so. It is reported as a fact and never lowers a result."
+  },
+  "notes": {
+    "unknown_assurance": "Assurance level not recognised - do not assume this proves more than it states.",
+    "issued": "Issuance confirms REWORK signed a credential with this digest. It is still not a review of the code or a claim the work is any good - and a \"submitted\" timestamp is a calendar promise, only \"confirmed\" means anchored in Bitcoin.",
+    "not_issued": "REWORK has no record of issuing a credential with this digest. A valid signature with no issuance record deserves suspicion: it could predate the registry, or it could be a key compromise.",
+    "revoked": "REWORK revoked this credential after issuing it. Its signature still verifies, which is exactly why revocation has to be checked: do not rely on it.",
+    "revocation_unchecked": "Whether this credential has since been revoked could not be checked just now. The signature is valid; treat the result as incomplete.",
+    "no_assurance_level": "This type of credential carries no assurance level. A valid signature shows REWORK issued it and that it has not been altered; it is not a review of how good the work is.",
+    "registry_not_kept": "REWORK keeps no per-digest record for this type of credential: it is signed afresh each time it is downloaded, so no two copies share a digest, and this lookup can neither confirm nor deny it. That is not a sign of forgery. Check its signature with verify_rework_credential; what the credential says about itself here is unverified until then.",
+    "registry_newest_only": "REWORK keeps a record of only the newest repository-control challenge for each person and repository: starting the ceremony again replaces it. An older challenge missing here is not a sign of forgery. Check its signature and expiry with verify_rework_credential; what the credential says about itself here is unverified until then.",
+    "claim_not_current": "REWORK issued this challenge, but the claim it belongs to is now {status}: it does not show control of the repository today.",
+    "certificate_active": "This is REWORK's current record of the certificate, as its public page shows it: a reviewer verified the work it lists. It is not a review of how good the work is, and a certificate can be revoked later, so check again before relying on it.",
+    "certificate_revoked": "REWORK revoked this certificate. Do not rely on it, or on any credential issued for it.",
+    "certificate_inactive": "REWORK holds this certificate, but it is not active, so its public page does not show it. Do not rely on it as it stands.",
+    "certificate_not_found": "REWORK holds no certificate under that ID or link. Check it was copied in full: this lookup cannot tell a mistyped ID from one that never existed.",
+    "certificate_unreadable": "REWORK's records could not be read just now, so nothing is known about this certificate either way. Try again shortly.",
+    "expert_found": "This is what REWORK shows about a verified expert without signing in. The tier says how much of their identity, skills and work REWORK has verified; it is not a review of how good the work is, and the headline and skills are their own words. Check each certificate by its ID before relying on it.",
+    "expert_not_found": "REWORK shows no verified expert publicly under that username or link. There may be no such profile, it may not be verified, or it may not be public: this answer does not say which, and it is not a sign that anything is wrong. If they sent you a certificate, check that instead.",
+    "expert_unreadable": "REWORK's records could not be read just now, so nothing is known about this expert either way. Try again shortly.",
+    "repository_found": "These are counts of what the REWORK Proof check saw on this repository. They are not a grade or a review of the code, and declared AI assistance is what authors wrote in commit messages: zero means none was declared.",
+    "repository_not_found": "REWORK publishes no summary for that repository. Its owner may not have made one public, the check may never have run there, or there may be no such repository: this answer does not say which, and it is not a sign that anything is wrong.",
+    "repository_unreadable": "REWORK's records could not be read just now, so nothing is known about this repository either way. Try again shortly."
+  },
+  "errors": {
+    "credential_required": "credential is required: pass the compact VC-JWT (three base64url segments separated by dots)",
+    "digest_required": "pass either `credential` (the VC-JWT) or `digest` (64 hex chars)",
+    "certificate_required": "certificate is required: pass a certificate ID (such as RW-CERT-...) or a link to a REWORK certificate page",
+    "certificate_unrecognised": "That is not a certificate ID or a REWORK certificate link. Pass the ID printed on the certificate, or its link (/verify/<id> or /certificates/share/<token>).",
+    "expert_required": "expert is required: pass a REWORK username or a link to a REWORK profile",
+    "expert_unrecognised": "That is not a REWORK username or profile link. Pass the username, or the link to the profile (/professional/<username>). A person cannot be looked up by name or email.",
+    "repository_required": "repository is required: pass a GitHub repository as owner/name, or a github.com link to it",
+    "repository_unrecognised": "That is not a GitHub repository. Pass it as owner/name, or as a github.com link to it."
+  },
+  "site": "https://reworkio.com",
+  "registry": {
+    "signed_afresh": [
+      "REWORKBuildReceipt",
+      "REWORKProofOfWorkCredential",
+      "REWORKVideoProvenanceReceipt",
+      "REWORKReputationPassport",
+      "REWORKReputationSummary"
+    ],
+    "certificate_type": "REWORKProofOfWorkCredential",
+    "newest_only": [
+      "REWORKHfRepoControl"
+    ]
+  }
+}

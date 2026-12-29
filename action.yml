@@ -1,5 +1,5 @@
 name: 'REWORK Proof Check'
-description: 'Report who actually wrote the commits in a pull request: signature state, author attribution, disclosed AI assistance.'
+description: 'Report who actually wrote the commits in a pull request, push or release: signature state, author attribution, declared AI assistance.'
 author: 'REWORK Digital'
 
 branding:
@@ -26,16 +26,58 @@ inputs:
     required: false
     default: 'false'
 
+  record-private:
+    description: >-
+      In a private repository, on a push or release run with `attest: true`:
+      let REWORK add the commit to its author's record. The proof never names
+      the repository. Needs the REWORKIO Proof GitHub App on the repository.
+      Has no effect in a public repository.
+    required: false
+    default: 'false'
+
   api-url:
     description: 'REWORK API base. Override only for self-hosted deployments.'
     required: false
     default: 'https://api.reworkdigital.io/api/v1'
 
-  fail-on-unsigned:
+  require-signed:
     description: >-
       Fail the check when any commit is unsigned. Off by default and we
       recommend leaving it off: most repositories never enable signing, and
-      an unsigned commit is not a defect.
+      an unsigned commit is not a defect. A `require_signed` key in
+      `.github/rework-proof.yml` (when the workflow checks the repository
+      out) takes precedence over this input, so the Action and the App read
+      one policy.
+    required: false
+    default: 'false'
+
+  require-ai-disclosure:
+    description: >-
+      Fail the check when no commit on the pull request states whether AI
+      assistance was used: a `Co-Authored-By:` trailer naming the assistant,
+      or the line `AI-Assisted: none`. Off by default. A
+      `require_ai_disclosure` key in `.github/rework-proof.yml` takes
+      precedence, as above.
+    required: false
+    default: 'false'
+
+  require-ai-disclosure-per-commit:
+    description: >-
+      Fail the check when any commit does not state whether AI assistance was
+      used. Stricter than `require-ai-disclosure`, which one statement on the
+      pull request satisfies: here every commit needs a `Co-Authored-By:` or
+      `Assisted-by:` trailer naming the assistant, or the line
+      `AI-Assisted: none`. Merge commits and commits by accounts ending in
+      `[bot]` are not asked. Off by default. A
+      `require_ai_disclosure_per_commit` key in `.github/rework-proof.yml`
+      takes precedence, as above.
+    required: false
+    default: 'false'
+
+  fail-on-unsigned:
+    description: >-
+      The older spelling of `require-signed`; either switches the same
+      thing on. Kept so existing workflows keep working.
     required: false
     default: 'false'
 
@@ -101,6 +143,19 @@ outputs:
       Base64 of the detached .ots file. Write it to disk and verify or
       upgrade it with standard `ots` tooling.
     value: ${{ steps.verify.outputs.ots-receipt }}
+  proof-recorded:
+    description: >-
+      On a push or release run with attest enabled: "true" when REWORK added
+      a proof of this commit to its author's record, for a reviewer to
+      confirm, else "false".
+      Empty on pull requests.
+    value: ${{ steps.verify.outputs.proof-recorded }}
+  proof-outcome:
+    description: >-
+      Why, on a push or release run: recorded, already_recorded,
+      private_repository, app_not_installed, no_member, github_not_connected, not_author,
+      commit_unreadable, incomplete_token or error.
+    value: ${{ steps.verify.outputs.proof-outcome }}
   hf-join-outcome:
     description: >-
       Result of the Hugging Face join when hf-repo is set: "joined",
@@ -131,9 +186,16 @@ runs:
       env:
         RP_GITHUB_TOKEN: ${{ inputs.github-token }}
         RP_ATTEST: ${{ inputs.attest }}
+        RP_RECORD_PRIVATE: ${{ inputs.record-private }}
         RP_API_URL: ${{ inputs.api-url }}
         RP_FAIL_ON_UNSIGNED: ${{ inputs.fail-on-unsigned }}
+        RP_REQUIRE_SIGNED: ${{ inputs.require-signed }}
+        RP_REQUIRE_AI_DISCLOSURE: ${{ inputs.require-ai-disclosure }}
+        RP_REQUIRE_AI_DISCLOSURE_PER_COMMIT: ${{ inputs.require-ai-disclosure-per-commit }}
         RP_REPOSITORY: ${{ github.repository }}
+        RP_EVENT_NAME: ${{ github.event_name }}
+        RP_SHA: ${{ github.sha }}
+        RP_ACTOR: ${{ github.actor }}
         RP_EVENT_PATH: ${{ github.event_path }}
         RP_API_SERVER: ${{ github.api_url }}
         RP_HF_REPO: ${{ inputs.hf-repo }}

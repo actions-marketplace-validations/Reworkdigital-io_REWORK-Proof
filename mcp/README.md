@@ -22,6 +22,46 @@ does **not** claim.
 
 No API key. No account. Every tool here reads public endpoints.
 
+### Or use the hosted server
+
+The same tools are served at a URL, for clients that take a remote
+server (Claude's connectors, for one) and for anyone who would rather not
+install anything:
+
+```
+https://api.reworkdigital.io/mcp
+```
+
+It speaks MCP's Streamable HTTP transport: POST one JSON-RPC message, get one
+JSON response. No login, no session, no cookies. To see the tools it offers:
+
+```bash
+curl -s https://api.reworkdigital.io/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Both servers read their tools from the same file,
+[`src/mcp-spec.json`](src/mcp-spec.json), so a tool is described the same way
+whichever one you use. One difference is worth knowing. With this package,
+`lookup_rework_attestation` hashes the credential on your machine and sends
+only the digest. With the hosted server the credential travels to REWORK,
+which hashes it there and stores nothing; pass `digest` yourself if you would
+rather it never left.
+
+A certificate credential (the file a certificate's share page downloads) is
+signed afresh each time, so no two copies share a digest and REWORK keeps no
+issuance record for it. Handed one, the lookup says so instead of "not
+issued", and looks up the certificate it names: only that certificate's id is
+sent, and the id is already public on the certificate's own page.
+
+The lookup reads every record REWORK keeps by digest: workflow attestations,
+Hugging Face joins, and Hugging Face repository-control challenges. REWORK
+keeps only the newest challenge for each person and repository, so an older
+one is answered as "no record kept" rather than "not issued". A challenge that
+is found says what its claim's state is now; only `verified` shows control.
+
+Every tool only reads, and each one says so (`readOnlyHint`), so a client can
+run them without asking each time.
+
 ## Tools
 
 | Tool | What it does |
@@ -30,6 +70,13 @@ No API key. No account. Every tool here reads public endpoints.
 | `get_rework_issuer_keys` | Fetches REWORK's public JWKS so you can verify offline yourself instead of trusting this server. |
 | `explain_rework_assurance` | Explains what an assurance level proves and what it explicitly does not. |
 | `lookup_rework_attestation` | Checks whether REWORK actually *issued* a credential — a forged-but-well-formed token fails this — and returns the current OpenTimestamps receipt, which may have been upgraded to a Bitcoin confirmation since issue. The credential is hashed locally; it never leaves your machine. |
+| `check_rework_certificate` | Checks a certificate from its ID or its link, which is what people usually share: whether REWORK holds it, whether it is active or revoked, and what its public page shows. Only the ID or link is sent, and it is already public. |
+| `check_rework_expert` | Checks whether REWORK publicly shows a verified expert under a username or profile link: name, headline, tier, location, the skills they list, and up to five active certificates to check in turn. It is what search engines are already shown. No contact details, and no lookup by name or email. |
+| `check_rework_repository` | Reads the REWORK Proof counts of a GitHub repository whose owner made them public: pull requests checked and merged, commits seen, signed, and declaring AI assistance. Counts only, never a grade. |
+
+For both of the last two, "nothing to show" is one answer whatever the
+reason: no such profile or repository, not verified, or not public. It never
+says which, and it is not a sign that anything is wrong.
 
 ### Why the verdict ships with a caveat
 
@@ -40,6 +87,41 @@ strong, and they are not. A `workflow-identity` attestation says GitHub
 vouched for who wrote the commits — it says nothing about whether the code
 works or is any good. Returning the verdict without its ceiling would invite
 exactly that misreading, so the ceiling travels with it.
+
+The ceilings are read at runtime from [`src/assurance.json`](src/assurance.json),
+the one file every REWORK surface renders them from:
+
+<!-- rework-assurance:begin -->
+**Workflow identity** (`workflow-identity`), moderate: strong on identity, silent on quality
+
+Proves: GitHub cryptographically vouched that a specific workflow run belongs to a specific repository and commit, and REWORK recorded the authorship signals that run observed: commit signature state, whether each commit resolves to the pull request author, and how many commit messages declared AI assistance.
+
+Does not prove: Nobody reviewed the code, ran it, or judged its quality. It does not say the work is good, only who the git history says wrote it. The AI count is what authors declared in commit messages: a zero means nothing was declared, not that no tool was used.
+
+**Reviewed reference** (`reviewed-reference`), moderate: human-checked, but of a demonstration rather than the artefact
+
+Proves: A REWORK reviewer watched a demonstration video and confirmed it corresponds to the claimed work, and the video is fingerprinted so reuse is detectable.
+
+Does not prove: The reviewer did not audit the source, reproduce the result, or verify claims made verbally in the video.
+
+**Cross-platform join** (`cross-platform-join`), moderate: strong on which bytes landed where and who controls both ends, silent on how they were made
+
+Proves: The exact bytes named by a manifest digest were present in the named Hugging Face repository, at the named commit, immediately after the named GitHub Actions run, confirmed by REWORK's own independent read of the Hub; and one REWORK account holds both the App installation on the GitHub repository's owner and a verified write-control claim on the Hugging Face repository.
+
+Does not prove: It does not prove that the workflow produced, trained, or evaluated the content. A run that downloads someone else's files and uploads them also carries bytes. Read the workflow reference to judge what the run actually did.
+
+**Repository checks passed** (`repository-checks`), moderate: read from GitHub for one exact commit, but the repository's owner wrote the checks
+
+Proves: When a REWORK reviewer approved the proof, REWORK read GitHub's own record of the automated checks on that exact commit. Every check that gave a result had passed, and the number that passed is kept with the certificate.
+
+Does not prove: REWORK did not run the code or read the tests. The repository's owner decides what its checks do, so a pass can cover a lot or very little. It says nothing about later commits. A certificate without this line was not judged: the repository may have no checks, or they may not have finished.
+<!-- rework-assurance:end -->
+
+`explain_rework_assurance` also returns `ai_declaration`: which commit-message
+trailers count as declared AI assistance (read from
+[`src/ai-trailers.json`](src/ai-trailers.json), the same list the Action and
+the App check use). A declared count of zero means no message declared a
+tool; it never means no tool was used.
 
 ## Zero dependencies, on purpose
 
@@ -67,7 +149,7 @@ is a convenience, not an authority.
 
 ## Related
 
-- [REWORK Proof Check](https://github.com/Reworkdigital-io/REWORK-Proof) — the
+- [REWORK Proof Check](https://github.com/reworkio/REWORK-Proof) — the
   GitHub Action that produces these attestations from a CI run.
 - [REWORK Proof App](https://github.com/apps/rework-proof) — the same
   verification posted automatically as a check run on every pull request.

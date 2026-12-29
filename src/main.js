@@ -17,13 +17,49 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
 
 const MAX_PAGES = 3;
 const PER_PAGE = 100;
 const HF_MAX_TREE_PAGES = 50;
 
-// Mirrors the server-side detector so a commit reads the same either way.
-const AI_TRAILER = /(Co-?Authored-?By:\s*(Claude|Copilot|GPT|ChatGPT|Gemini|Cursor|Devin|Codex)|Generated\s+(with|by)\s+\S+|🤖\s*Generated)/i;
+/* ── Declared AI assistance ─────────────────────────────────────────────────
+ *
+ * What counts as a declared assistant lives in `ai-trailers.json` beside this
+ * file, and every REWORK Proof runtime (this Action, the App's check run, the
+ * MCP server) reads that same definition, so a commit never reads as declared
+ * in one place and undeclared in another. The file is data, not code: a list
+ * of tool patterns and the trailer shapes they appear in.
+ *
+ * The honest limit, stated here because every summary below repeats it: this
+ * reads what the author WROTE in the commit message. "Nothing declared" means
+ * nothing declared. It never means no tool was used, because a message with
+ * no trailer looks identical whether or not one was.
+ */
+function loadAiTrailers(file) {
+  const spec = JSON.parse(fs.readFileSync(file || path.join(__dirname, 'ai-trailers.json'), 'utf8'));
+  const tools = spec.tools.map((t) => `(?:${t.pattern})`).join('|');
+  return {
+    tools: spec.tools.map((t) => t.name),
+    patterns: spec.patterns.map((p) => ({
+      id: p.id,
+      re: new RegExp(p.regex.split('{{tools}}').join(tools), 'i'),
+    })),
+  };
+}
+
+/** The matched declaration (the first pattern that hits), or null. */
+function detectAiTrailer(message, trailers) {
+  const text = message || '';
+  if (!text) return null;
+  for (const p of (trailers || AI_TRAILERS).patterns) {
+    const m = p.re.exec(text);
+    if (m) return m[0];
+  }
+  return null;
+}
+
+const AI_TRAILERS = loadAiTrailers();
 
 function out(name, value) {
   const f = process.env.GITHUB_OUTPUT;
@@ -44,6 +80,88 @@ function notice(msg) {
 function fail(msg) {
   process.stdout.write(`::error::${msg}\n`);
   process.exit(1);
+}
+
+/* ── Repository policy: when the report blocks ───────────────────────────
+ *
+ * By default this never fails a build. A repository can ask it to, and the
+ * ask lives in ONE place for both the Action and the App: the same two keys
+ * in `.github/rework-proof.yml`. When the file is in the checkout and sets
+ * either key, it is the whole statement and the workflow inputs are not
+ * consulted; without the file (or without a checkout step at all) the inputs
+ * `require-signed` / `require-ai-disclosure` decide. Only the literal words
+ * `true` and `false` count, so a quoted "true" switches nothing on.
+ */
+const POLICY_LINE = /^(require_signed|require_ai_disclosure_per_commit|require_ai_disclosure)\s*:\s*(true|false)\s*(?:#.*)?$/;
+
+// What satisfies require_ai_disclosure when no AI was involved. The positive
+// form is the co-author trailer above; this is the explicit "none".
+const NO_AI_STATEMENT = /^\s*AI-Assisted:\s*(none|no)\s*$/im;
+
+/** The policy keys a config file text sets, or null when it sets neither. */
+function policyFromConfig(text) {
+  const out = {};
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.match(POLICY_LINE);
+    if (m) out[m[1]] = m[2] === 'true';
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** The repository's policy: the config file when it speaks, else the inputs. */
+function resolvePolicy(configText, env) {
+  const fromFile = policyFromConfig(configText);
+  if (fromFile) {
+    return {
+      requireSigned: fromFile.require_signed === true,
+      requireAiDisclosure: fromFile.require_ai_disclosure === true,
+      requireAiDisclosurePerCommit: fromFile.require_ai_disclosure_per_commit === true,
+      source: 'config',
+    };
+  }
+  const on = (v) => String(v || '').toLowerCase() === 'true';
+  return {
+    // `fail-on-unsigned` is the older spelling of `require-signed`; both work.
+    requireSigned: on(env.RP_REQUIRE_SIGNED) || on(env.RP_FAIL_ON_UNSIGNED),
+    requireAiDisclosure: on(env.RP_REQUIRE_AI_DISCLOSURE),
+    requireAiDisclosurePerCommit: on(env.RP_REQUIRE_AI_DISCLOSURE_PER_COMMIT),
+    source: 'inputs',
+  };
+}
+
+/** What the policy says is not met, as sentences. Empty means the build passes. */
+function policyFailures(policy, counts) {
+  const out = [];
+  const total = Number(counts.total || 0);
+  if (!total) return out;
+  const unsigned = total - Number(counts.signed || 0);
+  if (policy.requireSigned && unsigned > 0) {
+    out.push(`require_signed: ${unsigned} of ${total} commit${total === 1 ? '' : 's'} carr${unsigned === 1 ? 'ies' : 'y'} no signature GitHub could verify.`);
+  }
+  if (policy.requireAiDisclosure && !counts.aiDisclosed && !counts.aiStated) {
+    out.push('require_ai_disclosure: no commit on this pull request states whether AI assistance was used. A Co-Authored-By trailer naming the assistant, or the line "AI-Assisted: none", satisfies it.');
+  }
+  // The per-commit key asks more: every commit says, so one statement does
+  // not cover the silent commits beside it. `unstated` is the short ids of
+  // the silent commits whose author could have said; `asked` is how many
+  // commits were asked at all (merge commits and machine accounts are not).
+  const unstated = Array.isArray(counts.unstated) ? counts.unstated : [];
+  if (policy.requireAiDisclosurePerCommit && unstated.length) {
+    const asked = Number(counts.asked || 0);
+    out.push(`require_ai_disclosure_per_commit: ${unstated.length} of ${asked} commit${asked === 1 ? '' : 's'} do${unstated.length === 1 ? 'es' : ''} not state whether AI assistance was used: ${unstated.slice(0, 10).join(', ')}${unstated.length > 10 ? ' and more' : ''}. Each commit needs a Co-Authored-By or Assisted-by trailer naming the assistant, or the line "AI-Assisted: none". Merge commits and commits by automation accounts are not asked.`);
+  }
+  return out;
+}
+
+/** The config file from the checkout, when there is one. */
+function readRepoConfig() {
+  const workspace = process.env.GITHUB_WORKSPACE;
+  if (!workspace) return '';
+  try {
+    return fs.readFileSync(`${workspace}/.github/rework-proof.yml`, 'utf8');
+  } catch {
+    return '';
+  }
 }
 
 async function gh(url, token) {
@@ -209,12 +327,141 @@ async function hfJoin(lines) {
   }
 }
 
+/* ── The signed attestation ────────────────────────────────────────────────
+ *
+ * One request for every event the action attests: a pull request, a push or
+ * a release. It sends the counts in `findings`, never code, and REWORK takes
+ * the repository, commit and account from the OIDC token alone.
+ *
+ * On a push or release run REWORK may also add a proof of the commit, for a
+ * reviewer to confirm, to the record of the member who wrote it (`body.proof`). That needs
+ * the run's account to be a connected REWORK member, a public repository (or
+ * `record-private: true` and the App on a private one, which is never named),
+ * and GitHub attributing the commit's author to that account. The outcome is
+ * reported either way; it never fails the build.
+ */
+async function requestAttestation(findings, lines) {
+  try {
+    const audience = 'https://reworkdigital.io';
+    const oidc = await idToken(audience);
+    const res = await fetch(`${process.env.RP_API_URL}/github-app/attest`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${oidc}`,
+        'Content-Type': 'application/json',
+      },
+      // Spelled out field by field: check_github_app_attestation.py reads
+      // these names and holds them to the server's AttestRunRequest.
+      body: JSON.stringify({
+        commits_total: findings.commits_total,
+        commits_signed: findings.commits_signed,
+        commits_foreign: findings.commits_foreign,
+        ai_disclosed: findings.ai_disclosed,
+        truncated: findings.truncated,
+        record_private: String(process.env.RP_RECORD_PRIVATE).toLowerCase() === 'true',
+      }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
+    const body = await res.json();
+    out('credential', body.credential || '');
+
+    const ts = body.timestamp || {};
+    out('timestamp-status', ts.status || 'unavailable');
+    out('credential-sha256', ts.digest_sha256 || '');
+    if (ts.ots_base64) out('ots-receipt', ts.ots_base64);
+
+    lines.push('', '---', '', `Signed attestation issued. Verify it offline against [REWORK's public key](${body.verify_url}) — no call back to REWORK required.`);
+
+    if (ts.status === 'submitted') {
+      // "submitted", not "confirmed": the calendar has promised to include
+      // this digest in its next Bitcoin batch, which lands roughly hourly.
+      // Saying "anchored in Bitcoin" now would be a claim the receipt does
+      // not yet support.
+      lines.push('', `Timestamp submitted to OpenTimestamps via \`${ts.calendar}\`. `
+        + `The receipt covers \`sha256:${(ts.digest_sha256 || '').slice(0, 16)}…\` and becomes `
+        + `independently verifiable once the calendar's next Bitcoin batch confirms — `
+        + `upgrade it any time with \`ots upgrade\`.`);
+    } else {
+      lines.push('', '_No timestamp: the OpenTimestamps calendars were unreachable. '
+        + 'The credential is unaffected — it is signed and verifiable either way._');
+    }
+
+    // Only push and release runs can add a proof; on a pull request the
+    // server says so and nothing is printed.
+    const proof = body.proof;
+    if (proof && proof.reason !== 'not_push_or_release') {
+      out('proof-recorded', proof.recorded ? 'true' : 'false');
+      out('proof-outcome', proof.reason || '');
+      lines.push('', `**Proof of work:** ${proof.message || proof.reason}`);
+    }
+  } catch (err) {
+    // An attestation failure must not fail somebody's build. The local
+    // result above is complete and correct on its own.
+    lines.push('', `_Attestation skipped: ${err.message}_`);
+    process.stdout.write(`::warning::REWORK attestation skipped: ${err.message}\n`);
+  }
+}
+
+/* ── A push or a release: the one commit the run built ───────────────────
+ *
+ * Outside a pull request there is no list of commits to judge, only the
+ * commit the run checked out (github.sha). The report and the attestation
+ * describe that commit alone: one commit, its signature, whether GitHub
+ * attributes it to the account that started the run, and whether its
+ * message declares AI help.
+ */
+async function attestHeadCommit(lines, { apiServer, repo, token }) {
+  const sha = (process.env.RP_SHA || '').trim();
+  const actor = (process.env.RP_ACTOR || '').trim();
+  let c;
+  try {
+    c = await gh(`${apiServer}/repos/${repo}/commits/${sha}`, token);
+  } catch (err) {
+    lines.push(`_Could not read commit \`${sha.slice(0, 7)}\`, so nothing was attested: ${err.message}_`);
+    process.stdout.write(`::warning::REWORK attestation skipped: ${err.message}\n`);
+    return;
+  }
+  const v = (c.commit && c.commit.verification) || {};
+  const signed = v.verified ? 1 : 0;
+  const login = (c.author && c.author.login) || '';
+  const isBot = login.endsWith('[bot]');
+  const foreign = Boolean(login && actor && !isBot && login.toLowerCase() !== actor.toLowerCase());
+  const ai = detectAiTrailer((c.commit && c.commit.message) || '') ? 1 : 0;
+
+  out('commits-total', 1);
+  out('commits-signed', signed);
+  out('commits-foreign', foreign ? 1 : 0);
+  out('commits-automation', isBot ? 1 : 0);
+  out('ai-disclosed', ai);
+
+  lines.push(`Commit \`${sha.slice(0, 7)}\`${signed ? ' carries a signature GitHub could verify' : ' is not signed'}.`);
+  if (!login) {
+    lines.push('', 'GitHub could not attribute its author to an account.');
+  } else if (foreign) {
+    lines.push('', `**Authored by @${login}**, not by @${actor}, who started this run.`);
+  } else {
+    lines.push('', `Authored by **@${login}**.`);
+  }
+  lines.push('', ai ? '**AI assistance declared** in the commit message.'
+    : '**No AI assistance declared** in the commit message. That means none was declared, not that none was used.');
+
+  await requestAttestation({
+    commits_total: 1,
+    commits_signed: signed,
+    commits_foreign: foreign ? 1 : 0,
+    ai_disclosed: ai,
+    truncated: false,
+  }, lines);
+}
+
+const ATTESTED_OUTSIDE_PR = new Set(['push', 'release']);
+
 async function main() {
   const token = process.env.RP_GITHUB_TOKEN;
   const repo = process.env.RP_REPOSITORY;
   const apiServer = process.env.RP_API_SERVER || 'https://api.github.com';
   const attest = String(process.env.RP_ATTEST).toLowerCase() === 'true';
-  const failUnsigned = String(process.env.RP_FAIL_ON_UNSIGNED).toLowerCase() === 'true';
+  const policy = resolvePolicy(readRepoConfig(), process.env);
 
   let event = {};
   try {
@@ -224,6 +471,16 @@ async function main() {
   }
 
   const pr = event.pull_request;
+  const eventName = (process.env.RP_EVENT_NAME || '').trim();
+  if ((!pr || !pr.number) && attest && ATTESTED_OUTSIDE_PR.has(eventName)) {
+    // A push or a release with attest on: attest the commit the run built,
+    // and let REWORK add it to the author's record when it can.
+    const lines = ['## REWORK Proof', ''];
+    await attestHeadCommit(lines, { apiServer, repo, token });
+    await hfJoin(lines);
+    summary(lines.join('\n'));
+    return;
+  }
   if (!pr || !pr.number) {
     out('commits-total', 0);
     if ((process.env.RP_HF_REPO || '').trim()) {
@@ -258,6 +515,13 @@ async function main() {
   const foreign = [];
   const automation = [];
   const aiDisclosed = [];
+  // What each commit message SAID about AI, three ways: named an assistant
+  // (aiDisclosed), stated none was used, or said nothing. `unstated` is the
+  // silent commits the per-commit policy counts: a merge commit and a
+  // machine account cannot add a line, so they are not asked.
+  let statedNone = 0;
+  let asked = 0;
+  const unstated = [];
   for (const c of commits) {
     const v = (c.commit && c.commit.verification) || {};
     if (v.verified) signed += 1;
@@ -275,8 +539,15 @@ async function main() {
         foreign.push(`${c.sha.slice(0, 7)} (${login})`);
       }
     }
-    if (AI_TRAILER.test((c.commit && c.commit.message) || '')) {
+    const message = (c.commit && c.commit.message) || '';
+    const notAsked = (c.parents || []).length > 1 || Boolean(login && login.endsWith('[bot]'));
+    if (!notAsked) asked += 1;
+    if (detectAiTrailer(message)) {
       aiDisclosed.push(c.sha.slice(0, 7));
+    } else if (NO_AI_STATEMENT.test(message)) {
+      statedNone += 1;
+    } else if (!notAsked) {
+      unstated.push(c.sha.slice(0, 7));
     }
   }
 
@@ -304,8 +575,19 @@ async function main() {
     }
   }
   if (aiDisclosed.length) {
-    lines.push('', `**AI assistance disclosed** in ${aiDisclosed.length} commit${aiDisclosed.length === 1 ? '' : 's'}: ${aiDisclosed.slice(0, 10).join(', ')}`);
-    lines.push('', 'This does not lower the result. Declaring a co-author is good practice, and REWORK reports it rather than penalising it.');
+    lines.push('', `**AI assistance declared** in ${aiDisclosed.length} commit${aiDisclosed.length === 1 ? '' : 's'}: ${aiDisclosed.slice(0, 10).join(', ')}`);
+    lines.push('', 'The author wrote the declaration in the commit message. That is good practice, not a flag, and it does not lower the result.');
+  } else {
+    // "None declared" is the only honest phrasing. A message with no trailer
+    // looks the same whether or not a tool wrote the code, so this line can
+    // report absence of a declaration and nothing more.
+    lines.push('', '**No AI assistance declared.** None of these commit messages names a coding assistant. That means none was declared, not that none was used: this reads commit messages, it cannot see how the code was written.');
+  }
+  // The three numbers, on every pull request. "Declared in 1 commit" alone
+  // leaves a reader to assume the other commits said no; most of the time
+  // they said nothing at all, and that is a different fact.
+  if (total) {
+    lines.push('', `**What the commit messages said about AI:** ${aiDisclosed.length} named an assistant, ${statedNone} stated none was used, ${total - aiDisclosed.length - statedNone} said nothing.`);
   }
   if (truncated) {
     lines.push('', `**Only the first ${PER_PAGE * MAX_PAGES} commits were read.** This pull request is larger than that, so the result is inconclusive rather than clean.`);
@@ -315,53 +597,13 @@ async function main() {
   }
 
   if (attest) {
-    try {
-      const audience = 'https://reworkdigital.io';
-      const oidc = await idToken(audience);
-      const res = await fetch(`${process.env.RP_API_URL}/github-app/attest`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${oidc}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          commits_total: total,
-          commits_signed: signed,
-          commits_foreign: foreign.length,
-          ai_disclosed: aiDisclosed.length,
-          truncated,
-        }),
-      });
-      if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
-      const body = await res.json();
-      out('credential', body.credential || '');
-
-      const ts = body.timestamp || {};
-      out('timestamp-status', ts.status || 'unavailable');
-      out('credential-sha256', ts.digest_sha256 || '');
-      if (ts.ots_base64) out('ots-receipt', ts.ots_base64);
-
-      lines.push('', '---', '', `Signed attestation issued. Verify it offline against [REWORK's public key](${body.verify_url}) — no call back to REWORK required.`);
-
-      if (ts.status === 'submitted') {
-        // "submitted", not "confirmed": the calendar has promised to include
-        // this digest in its next Bitcoin batch, which lands roughly hourly.
-        // Saying "anchored in Bitcoin" now would be a claim the receipt does
-        // not yet support.
-        lines.push('', `Timestamp submitted to OpenTimestamps via \`${ts.calendar}\`. `
-          + `The receipt covers \`sha256:${(ts.digest_sha256 || '').slice(0, 16)}…\` and becomes `
-          + `independently verifiable once the calendar's next Bitcoin batch confirms — `
-          + `upgrade it any time with \`ots upgrade\`.`);
-      } else {
-        lines.push('', '_No timestamp: the OpenTimestamps calendars were unreachable. '
-          + 'The credential is unaffected — it is signed and verifiable either way._');
-      }
-    } catch (err) {
-      // An attestation failure must not fail somebody's build. The local
-      // result above is complete and correct on its own.
-      lines.push('', `_Attestation skipped: ${err.message}_`);
-      process.stdout.write(`::warning::REWORK attestation skipped: ${err.message}\n`);
-    }
+    await requestAttestation({
+      commits_total: total,
+      commits_signed: signed,
+      commits_foreign: foreign.length,
+      ai_disclosed: aiDisclosed.length,
+      truncated,
+    }, lines);
   }
 
   await hfJoin(lines);
@@ -376,9 +618,21 @@ async function main() {
 
   summary(lines.join('\n'));
 
-  if (failUnsigned && signed < total) {
-    fail(`${total - signed} unsigned commit(s) and fail-on-unsigned is enabled.`);
+  // Outside the loop above on purpose: the statement is a property of the
+  // pull request (any commit may carry it), and it is read only by the
+  // policy, never reported as a finding.
+  const aiStated = commits.some((c) => NO_AI_STATEMENT.test((c.commit && c.commit.message) || ''));
+  const failures = policyFailures(policy, { total, signed, aiDisclosed: aiDisclosed.length, aiStated, unstated, asked });
+  if (failures.length) {
+    const where = policy.source === 'config' ? '.github/rework-proof.yml' : 'the workflow inputs';
+    fail(`This repository asked for this check to block (${where}). Not met: ${failures.join(' ')}`);
   }
 }
 
-main().catch((err) => fail(`REWORK Proof failed: ${err.message}`));
+// Loaded as a module (the published checks execute the detector against a
+// fixture corpus), nothing runs; invoked by the action, everything does.
+if (require.main === module) {
+  main().catch((err) => fail(`REWORK Proof failed: ${err.message}`));
+}
+
+module.exports = { loadAiTrailers, detectAiTrailer, hfManifestDigest };
